@@ -1,0 +1,413 @@
+openapi: 3.0.3
+info:
+  title: History Service API
+  description: Service for tracking barcode generation history, batch processing, and cleanup logic. (п.1.1 ТЗ)
+  version: 1.0.0
+
+servers:
+  - url: /
+    description: History Service
+
+paths:
+  # === USER ENDPOINTS ===
+  /api/v1/history:
+    get:
+      summary: Get user generation history (п.8.1 ТЗ)
+      tags:
+        - User
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 10
+        - name: type
+          in: query
+          schema:
+            type: string
+            enum: [PDF417, CODE128]
+        - name: edited
+          in: query
+          schema:
+            type: boolean
+        - name: sortBy
+          in: query
+          schema:
+            type: string
+            default: createdAt
+        - name: sortDir
+          in: query
+          schema:
+            type: string
+            enum: [asc, desc]
+            default: desc
+        - name: revision
+          in: query
+          schema:
+            type: string
+        - name: source
+          in: query
+          schema:
+            type: string
+            enum: [SINGLE, BULK, API]
+        - name: from
+          in: query
+          description: Filter by date (YYYY-MM-DD)
+          schema:
+            type: string
+            format: date
+        - name: to
+          in: query
+          description: Filter by date (YYYY-MM-DD)
+          schema:
+            type: string
+            format: date
+        - name: search
+          in: query
+          description: Text search in barcode data fields
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HistoryResponse'
+
+  /api/v1/history/{id}:
+    get:
+      summary: Get specific barcode details (п.8.1 ТЗ)
+      tags:
+        - User
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Barcode'
+        '404':
+          description: Not found
+
+    delete:
+      summary: Soft delete barcode (п.7.1 ТЗ)
+      tags:
+        - User
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Deleted successfully
+        '404':
+          description: Not found
+
+  /api/v1/history/{id}/status:
+    get:
+      summary: Check if barcode can be edited (п.7.5.1 ТЗ)
+      tags:
+        - User
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  canEdit:
+                    type: boolean
+
+  /api/v1/history/bulk/{batchId}:
+    get:
+      summary: Get all barcodes from a batch with stats (п.8.1, п.5.3 ТЗ)
+      tags:
+        - User
+      parameters:
+        - name: batchId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Barcode'
+                  stats:
+                    type: object
+
+  /api/v1/history/stats:
+    get:
+      summary: Get user history statistics (п.8.1 ТЗ)
+      tags:
+        - User
+      parameters:
+        - name: from
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: to
+          in: query
+          schema:
+            type: string
+            format: date
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+
+  # === ADMIN ENDPOINTS ===
+  /admin/history:
+    get:
+      summary: Admin list barcodes for user (п.8.1 ТЗ)
+      tags:
+        - Admin
+      parameters:
+        - name: userId
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: page
+          in: query
+          schema:
+            type: integer
+        - name: limit
+          in: query
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Success
+
+  /admin/history/{id}:
+    get:
+      summary: Admin get barcode (п.8.1 ТЗ)
+      tags:
+        - Admin
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Success
+
+    delete:
+      summary: Admin hard/soft delete (п.7.1 ТЗ)
+      tags:
+        - Admin
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Success
+
+    patch:
+      summary: Update barcode after edit (п.7.5.2 ТЗ)
+      tags:
+        - Admin
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                status:
+                  type: boolean
+                  description: New editFlag status
+                barcodeUrl:
+                  type: string
+      responses:
+        '200':
+          description: Success
+
+  /admin/dlq/reprocess/{messageId}:
+    post:
+      summary: Manual reprocess from DLQ (п.13.7 ТЗ)
+      tags:
+        - Admin
+      parameters:
+        - name: messageId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Success
+
+  /admin/dlq/stats:
+    get:
+      summary: Get DLQ statistics (п.13.7 ТЗ)
+      tags:
+        - Admin
+      responses:
+        '200':
+          description: Success
+
+  # === INTERNAL ENDPOINTS ===
+  /internal/history/batch:
+    post:
+      summary: Batch get barcodes by IDs (Internal) (п.5.1 ТЗ)
+      tags:
+        - Internal
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ids]
+              properties:
+                ids:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        '200':
+          description: Success
+
+  /internal/barcode/{id}:
+    get:
+      summary: Get barcode for BFF with strict DTO (п.14 ТЗ)
+      tags:
+        - Internal
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Success
+
+  /internal/barcode/{id}/check-free-edit:
+    get:
+      summary: Internal check for free edit availability (п.14 ТЗ)
+      tags:
+        - Internal
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Success
+
+  /internal/failed:
+    post:
+      summary: Register failed generation (п.4.3 ТЗ)
+      tags:
+        - Internal
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FailedGenerationRequest'
+      responses:
+        '201':
+          description: Created
+
+components:
+  schemas:
+    Barcode:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        userId: { type: string, format: uuid }
+        itemType: { type: string, example: PDF417 }
+        source: { type: string, enum: [SINGLE, BULK, API] }
+        revision: { type: string, nullable: true }
+        batchId: { type: string, nullable: true }
+        barcodeUrl: { type: string }
+        fields: { type: object }
+        billing: { type: object }
+        editsUsed: { type: integer }
+        editsLimit: { type: integer }
+        expiresAt: { type: string, format: date-time, nullable: true }
+        deletedAt: { type: string, format: date-time, nullable: true }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    HistoryResponse:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Barcode'
+        meta:
+          $ref: '#/components/schemas/PaginationMeta'
+
+    PaginationMeta:
+      type: object
+      properties:
+        page: { type: integer }
+        limit: { type: integer }
+        total: { type: integer }
+        totalPages: { type: integer }
+
+    FailedGenerationRequest:
+      type: object
+      required: [id, userId, errorCode, errorMessage]
+      properties:
+        id: { type: string, format: uuid }
+        userId: { type: string, format: uuid }
+        revision: { type: string }
+        errorCode: { type: string }
+        errorMessage: { type: string }
+        billingTransactionId: { type: string }
+        expiresAtDays: { type: integer, default: 30 }
+

@@ -1,0 +1,72 @@
+services:
+  history:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: history
+    ports:
+      - "6001:6001"
+    environment:
+      - PORT=6001
+      - DATABASE_URL=postgres://postgres:postgres@postgres-db:5432/history?sslmode=disable
+      - JWT_ACCESS_SECRET=your-shared-jwt-access-secret-minimum-32-chars
+      - SERVICE_KEY=bff-to-history-internal-api-key-98765
+      - KAFKA_BROKERS=kafka-broker:9092
+      - BARCODE_RETENTION_DAYS=90
+      - FAILED_RETENTION_DAYS=30
+      - FREE_EDITS_LIMIT=1
+    depends_on:
+      - postgres-db
+      - kafka-broker
+    networks:
+      - app-network
+
+  postgres-db:
+    image: postgres:15-alpine
+    container_name: postgres-db
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=history
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./migrations/init.sql:/docker-entrypoint-initdb.d/init.sql
+    networks:
+      - app-network
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:latest
+    container_name: zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    networks:
+      - app-network
+
+  kafka-broker:
+    image: confluentinc/cp-kafka:latest
+    container_name: kafka-broker
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-broker:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+    networks:
+      - app-network
+
+networks:
+  app-network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+    driver: local
+

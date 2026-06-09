@@ -1,0 +1,74 @@
+basePath: /api
+definitions:
+  domain.Stats:
+    properties:
+      bySource:
+        additionalProperties:
+          type: integer
+        type: object
+      byType:
+        additionalProperties:
+          type: integer
+        type: object
+      failedByErrorCode:
+        additionalProperties:
+          type: integer
+        type: object
+      totalEdits:
+        type: integer
+      totalFailed:
+        type: integer
+      totalRecords:
+        type: integer
+    type: object
+host: localhost:8083
+info:
+  contact: {}
+  description: API for history of generated barcodes.
+  title: History Service API
+  version: "1.0"
+paths:
+  /v1/history/bulk/{batchId}:
+    get:
+      consumes:
+      - application/json
+      description: Returns all barcodes in a batch with stats
+      parameters:
+      - description: Batch ID
+        in: path
+        name: batchId
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties: true
+            type: object
+      summary: Get bulk history
+      tags:
+      - bulk
+  /v1/history/bulk/{batchId}/stats:
+    get:
+      consumes:
+      - application/json
+      description: Returns stats for a specific batch
+      parameters:
+      - description: Batch ID
+        in: path
+        name: batchId
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/domain.Stats'
+      summary: Get bulk history stats
+      tags:
+      - bulk
+swagger: "2.0"
