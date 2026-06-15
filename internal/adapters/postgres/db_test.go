@@ -230,6 +230,29 @@ func TestItemRepository_GetByUserID(t *testing.T) {
 			t.Errorf("expected 1 item, got %d", len(items))
 		}
 	})
+
+	t.Run("Limit exceeds maxPageLimit", func(t *testing.T) {
+		// Request with limit=10000 should be capped to maxPageLimit (100)
+		mock.ExpectQuery("SELECT COUNT(.+) FROM barcodes WHERE user_id = (.+)").
+			WithArgs(userID).
+			WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+
+		mock.ExpectQuery("SELECT (.+) FROM barcodes WHERE user_id = (.+)").
+			WithArgs(userID, 100, 0).
+			WillReturnRows(sqlmock.NewRows([]string{
+				"id", "barcode_url", "item_type", "source", "revision", "batch_id", "fields", "billing",
+				"edits_used", "edits_limit", "user_id", "expires_at", "deleted_at",
+				"created_at", "updated_at",
+			}).AddRow("id1", "url", "PDF417", "SINGLE", nil, nil, []byte("{}"), []byte("{}"), 0, 1, userID, nil, nil, time.Now(), time.Now()))
+
+		items, total, err := repo.GetByUserID(context.Background(), userID, domain.Filter{Limit: 10000, Page: 1})
+		if err != nil {
+			t.Errorf("error was not expected: %s", err)
+		}
+		if total != 1 || len(items) != 1 {
+			t.Errorf("expected 1 item, got %d", len(items))
+		}
+	})
 }
 
 func TestItemRepository_GetByIDs(t *testing.T) {
@@ -250,7 +273,7 @@ func TestItemRepository_GetByIDs(t *testing.T) {
 			"created_at", "updated_at",
 		}).AddRow("id1", "url", "PDF417", "SINGLE", nil, nil, []byte("{}"), []byte("{}"), 0, 1, "u1", nil, nil, time.Now(), time.Now()))
 
-	items, err := repo.GetByIDs(context.Background(), ids)
+	items, err := repo.GetByIDs(context.Background(), "", ids)
 	if err != nil {
 		t.Errorf("expected no error, got %v", err)
 	}
@@ -269,13 +292,21 @@ func TestItemRepository_HardDeleteExpired(t *testing.T) {
 	repo := NewItemRepository(db)
 	now := time.Now()
 
-	mock.ExpectExec("DELETE FROM failed_generations WHERE created_at < (.+)").
-		WithArgs(now).
+	// (п.13 аудита): чанковое удаление — первый чанк возвращает 3 строки, второй — 0 (выход)
+	mock.ExpectExec("DELETE FROM failed_generations WHERE ctid IN").
+		WithArgs(now, 5000).
 		WillReturnResult(sqlmock.NewResult(0, 3))
+	mock.ExpectExec("DELETE FROM failed_generations WHERE ctid IN").
+		WithArgs(now, 5000).
+		WillReturnResult(sqlmock.NewResult(0, 0))
 
-	mock.ExpectExec("DELETE FROM barcodes WHERE (.+)").
-		WithArgs(now).
+	// Первый чанк barcodes возвращает 5 строк, второй — 0 (выход)
+	mock.ExpectExec("DELETE FROM barcodes WHERE ctid IN").
+		WithArgs(now, 5000).
 		WillReturnResult(sqlmock.NewResult(0, 5))
+	mock.ExpectExec("DELETE FROM barcodes WHERE ctid IN").
+		WithArgs(now, 5000).
+		WillReturnResult(sqlmock.NewResult(0, 0))
 
 	count, err := repo.HardDeleteExpired(context.Background(), now, now)
 	if err != nil {
@@ -283,6 +314,10 @@ func TestItemRepository_HardDeleteExpired(t *testing.T) {
 	}
 	if count != 8 {
 		t.Errorf("expected 8 deleted records, got %d", count)
+	}
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("not all expectations were met: %v", err)
 	}
 }
 
@@ -320,6 +355,70 @@ func TestBatchHistoryRepository_Create(t *testing.T) {
 		}
 		mock.ExpectExec("INSERT INTO batch_history").WillReturnResult(sqlmock.NewResult(1, 1))
 		err = repo.Create(context.Background(), batch)
+		if err != nil {
+			t.Errorf("expected no error, got %v", err)
+		}
+	})
+}
+
+func TestBatchHistoryRepository_Upsert(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("error opening stub db: %v", err)
+	}
+	defer db.Close()
+
+	repo := NewBatchHistoryRepository(db)
+
+	t.Run("Insert new record", func(t *testing.T) {
+		batch := &domain.BatchHistory{
+			BatchID:       "b1",
+			UserID:        "u1",
+			Requested:     10,
+			Approved:      8,
+			Generated:     5,
+			Failed:        0,
+			Status:        domain.BatchStatusPartialGenerated,
+			TotalCharged:  100,
+			TotalReleased: 0,
+			CreatedAt:     time.Now(),
+			UpdatedAt:     time.Now(),
+		}
+
+		mock.ExpectExec("INSERT INTO batch_history .+ ON CONFLICT .+ DO UPDATE SET").
+			WithArgs(batch.BatchID, batch.UserID, batch.Requested, batch.Approved, batch.Generated,
+				batch.Failed, string(batch.Status), batch.TotalCharged, batch.TotalReleased,
+				batch.StartedAt, batch.CompletedAt, batch.CreatedAt, batch.UpdatedAt).
+			WillReturnResult(sqlmock.NewResult(1, 1))
+
+		err = repo.Upsert(context.Background(), batch)
+		if err != nil {
+			t.Errorf("expected no error, got %v", err)
+		}
+	})
+
+	t.Run("Update existing record (upsert)", func(t *testing.T) {
+		batch := &domain.BatchHistory{
+			BatchID:       "b1",
+			UserID:        "u1",
+			Requested:     20,
+			Approved:      15,
+			Generated:     15,
+			Failed:        0,
+			Status:        domain.BatchStatusFull,
+			TotalCharged:  200,
+			TotalReleased: 50,
+			CreatedAt:     time.Now(),
+			UpdatedAt:     time.Now(),
+		}
+
+		mock.ExpectExec("INSERT INTO batch_history .+ ON CONFLICT .+ DO UPDATE SET").
+			WithArgs(batch.BatchID, batch.UserID, batch.Requested, batch.Approved, batch.Generated,
+				batch.Failed, string(batch.Status), batch.TotalCharged, batch.TotalReleased,
+				batch.StartedAt, batch.CompletedAt, batch.CreatedAt, batch.UpdatedAt).
+			WillReturnResult(sqlmock.NewResult(1, 1))
+
+		err = repo.Upsert(context.Background(), batch)
 		if err != nil {
 			t.Errorf("expected no error, got %v", err)
 		}

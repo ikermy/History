@@ -7,6 +7,7 @@ import (
 type BatchStatus string
 
 const (
+	BatchStatusPending          BatchStatus = "PENDING" // начальный статус, выставляется БД по умолчанию
 	BatchStatusFull             BatchStatus = "FULL"
 	BatchStatusPartialApproved  BatchStatus = "PARTIAL_APPROVED"
 	BatchStatusPartialGenerated BatchStatus = "PARTIAL_GENERATED"

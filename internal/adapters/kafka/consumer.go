@@ -2,7 +2,6 @@ package kafka
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"log"
@@ -14,20 +13,27 @@ import (
 	"github.com/segmentio/kafka-go"
 )
 
+const (
+	dlqWorkerPoolSize = 1000 // (п.7 аудита): макс. количество параллельных горутин для DLQ-ретраев
+	dlqMaxRetries     = 10   // (п.3 аудита): макс. количество ретраев для DLQ-сообщения
+)
+
 type Consumer struct {
-	brokers     []string
-	historyRepo ports.ItemRepository
-	batchRepo   ports.BatchHistoryRepository
-	dlqRepo     ports.DLQRepository
-	publisher   ports.EventPublisher
-	readerGen   *kafka.Reader
-	readerEdit  *kafka.Reader
-	readerBulk  *kafka.Reader
-	readerDLQ   *kafka.Reader
+	brokers        []string
+	historyRepo    ports.ItemRepository
+	batchRepo      ports.BatchHistoryRepository
+	dlqRepo        ports.DLQRepository
+	publisher      ports.EventPublisher
+	freeEditsLimit int // (п.17 аудита): количество бесплатных правок из конфига
+	readerGen      *kafka.Reader
+	readerEdit     *kafka.Reader
+	readerBulk     *kafka.Reader
+	readerDLQ      *kafka.Reader
+	dlqWorkerPool  chan struct{} // (п.7 аудита): семафор для ограничения параллельных DLQ-воркеров
 }
 
-func NewConsumer(brokers []string, historyRepo ports.ItemRepository, batchRepo ports.BatchHistoryRepository, dlqRepo ports.DLQRepository, publisher ports.EventPublisher) *Consumer {
-	log.Printf("kafka consumer: initializing readers with brokers: %v", brokers)
+func NewConsumer(brokers []string, historyRepo ports.ItemRepository, batchRepo ports.BatchHistoryRepository, dlqRepo ports.DLQRepository, publisher ports.EventPublisher, freeEditsLimit int) *Consumer {
+	log.Printf("kafka consumer: initializing readers with brokers: %v, freeEditsLimit: %d", brokers, freeEditsLimit)
 
 	readerGen := kafka.NewReader(kafka.ReaderConfig{
 		Brokers:  brokers,
@@ -62,15 +68,17 @@ func NewConsumer(brokers []string, historyRepo ports.ItemRepository, batchRepo p
 	})
 
 	return &Consumer{
-		brokers:     brokers,
-		historyRepo: historyRepo,
-		batchRepo:   batchRepo,
-		dlqRepo:     dlqRepo,
-		publisher:   publisher,
-		readerGen:   readerGen,
-		readerEdit:  readerEdit,
-		readerBulk:  readerBulk,
-		readerDLQ:   readerDLQ,
+		brokers:        brokers,
+		historyRepo:    historyRepo,
+		batchRepo:      batchRepo,
+		dlqRepo:        dlqRepo,
+		publisher:      publisher,
+		freeEditsLimit: freeEditsLimit,
+		readerGen:      readerGen,
+		readerEdit:     readerEdit,
+		readerBulk:     readerBulk,
+		readerDLQ:      readerDLQ,
+		dlqWorkerPool:  make(chan struct{}, dlqWorkerPoolSize), // (п.7 аудита): лимит параллельных DLQ-воркеров
 	}
 }
 
@@ -97,14 +105,15 @@ func (c *Consumer) Close() {
 }
 
 type GeneratedPayload struct {
-	ID         string          `json:"buildId"`            // (п.4.2 ТЗ)
-	UserID     string          `json:"userId"`             // (п.4.2 ТЗ)
-	BatchID    *string         `json:"batchId,omitempty"`  // (п.4.2 ТЗ) - исправлено с bulkId на batchId
-	Revision   *string         `json:"revision,omitempty"` // (п.4.2 ТЗ)
-	BarcodeURL string          `json:"barcodeUrl"`         // (п.4.2 ТЗ): URL-строка согласно уточнению
-	Fields     json.RawMessage `json:"fields"`             // (п.4.2 ТЗ)
-	Billing    json.RawMessage `json:"billing"`            // (п.4.2 ТЗ) - используем RawMessage для гибкости
-	CreatedAt  time.Time       `json:"timestamp"`          // (п.4.2 ТЗ)
+	ID          string          `json:"buildId"`            // (п.4.2 ТЗ)
+	UserID      string          `json:"userId"`             // (п.4.2 ТЗ)
+	BatchID     *string         `json:"batchId,omitempty"`  // (п.4.2 ТЗ) - исправлено с bulkId на batchId
+	Revision    *string         `json:"revision,omitempty"` // (п.4.2 ТЗ)
+	BarcodeType string          `json:"barcodeType"`        // (п.10 аудита): тип баркода от BFF (CODE128, PDF417 и т.д.)
+	BarcodeURL  string          `json:"barcodeUrl"`         // (п.4.2 ТЗ): URL-строка согласно уточнению
+	Fields      json.RawMessage `json:"fields"`             // (п.4.2 ТЗ)
+	Billing     json.RawMessage `json:"billing"`            // (п.4.2 ТЗ) - используем RawMessage для гибкости
+	CreatedAt   time.Time       `json:"createdAt"`          // (п.9 аудита): исправлено с timestamp на createdAt
 }
 
 type EditedPayload struct {
@@ -154,17 +163,23 @@ func (c *Consumer) handleBarcodeNew(ctx context.Context, msg kafka.Message) { //
 		return
 	}
 
+	// (п.10 аудита): Используем BarcodeType из Kafka-сообщения, дефолт PDF417 если пусто
+	barcodeType := payload.BarcodeType
+	if barcodeType == "" {
+		barcodeType = "PDF417"
+	}
+
 	item := &domain.GeneratedItem{
 		ID:         payload.ID,
 		UserID:     payload.UserID,
-		ItemType:   "PDF417", // Дефолт или парсинг
+		ItemType:   barcodeType,
 		Source:     domain.SourceSingle,
 		Revision:   payload.Revision,
 		BatchID:    payload.BatchID,
 		BarcodeURL: payload.BarcodeURL,
 		Fields:     payload.Fields,
 		Billing:    payload.Billing,
-		EditsLimit: 1,
+		EditsLimit: c.freeEditsLimit, // (п.17 аудита): используем значение из конфига
 		CreatedAt:  payload.CreatedAt,
 		UpdatedAt:  payload.CreatedAt,
 	}
@@ -258,6 +273,13 @@ func (c *Consumer) consumeBulk(ctx context.Context) {
 	}
 }
 
+func batchStatusOrDefault(status domain.BatchStatus) domain.BatchStatus {
+	if status == "" {
+		return domain.BatchStatusPending
+	}
+	return status
+}
+
 func (c *Consumer) handleBulkStatus(ctx context.Context, msg kafka.Message) {
 	var payload BulkStatusPayload
 	if err := json.Unmarshal(msg.Value, &payload); err != nil {
@@ -267,56 +289,26 @@ func (c *Consumer) handleBulkStatus(ctx context.Context, msg kafka.Message) {
 		return
 	}
 
-	batch, err := c.batchRepo.GetByID(ctx, payload.BatchID)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			// Если не найден, создадим новый
-			batch = &domain.BatchHistory{
-				BatchID:       payload.BatchID,
-				UserID:        payload.UserID,
-				Requested:     payload.Requested,
-				Approved:      payload.Approved,
-				Generated:     payload.Generated,
-				Failed:        payload.Failed,
-				Status:        payload.Status,
-				TotalCharged:  payload.TotalCharged,
-				TotalReleased: payload.TotalReleased,
-				CreatedAt:     time.Now(),
-				UpdatedAt:     time.Now(),
-			}
-			if err := c.batchRepo.Create(ctx, batch); err != nil {
-				log.Printf("failed to create batch history %s: %v", batch.BatchID, err)
-				metrics.KafkaErrorsTotal.WithLabelValues("bulk.status").Inc()
-				c.saveToDLQ(ctx, "bulk.status", msg.Value, err, 0)
-			} else {
-				log.Printf("kafka consumer: successfully created batch history %s", batch.BatchID)
-				metrics.KafkaMessagesProcessed.WithLabelValues("bulk.status").Inc()
-			}
-			return
-		}
-		// Другая ошибка БД
-		log.Printf("failed to query batch history %s: %v", payload.BatchID, err)
-		metrics.KafkaErrorsTotal.WithLabelValues("bulk.status").Inc()
-		c.saveToDLQ(ctx, "bulk.status", msg.Value, err, 0)
-		return
+	batch := &domain.BatchHistory{
+		BatchID:       payload.BatchID,
+		UserID:        payload.UserID,
+		Requested:     payload.Requested,
+		Approved:      payload.Approved,
+		Generated:     payload.Generated,
+		Failed:        payload.Failed,
+		Status:        batchStatusOrDefault(payload.Status),
+		TotalCharged:  payload.TotalCharged,
+		TotalReleased: payload.TotalReleased,
+		CreatedAt:     time.Now(),
+		UpdatedAt:     time.Now(),
 	}
 
-	// Update existing batch
-	batch.Requested = payload.Requested
-	batch.Approved = payload.Approved
-	batch.Generated = payload.Generated
-	batch.Failed = payload.Failed
-	batch.Status = payload.Status
-	batch.TotalCharged = payload.TotalCharged
-	batch.TotalReleased = payload.TotalReleased
-	batch.UpdatedAt = time.Now()
-
-	if err := c.batchRepo.Update(ctx, batch); err != nil {
-		log.Printf("failed to update batch history %s: %v", batch.BatchID, err)
+	if err := c.batchRepo.Upsert(ctx, batch); err != nil {
+		log.Printf("failed to upsert batch history %s: %v", batch.BatchID, err)
 		metrics.KafkaErrorsTotal.WithLabelValues("bulk.status").Inc()
 		c.saveToDLQ(ctx, "bulk.status", msg.Value, err, 0)
 	} else {
-		log.Printf("kafka consumer: successfully updated batch history %s", batch.BatchID)
+		log.Printf("kafka consumer: successfully upserted batch history %s", batch.BatchID)
 		metrics.KafkaMessagesProcessed.WithLabelValues("bulk.status").Inc()
 	}
 }
@@ -361,39 +353,61 @@ func (c *Consumer) consumeDLQ(ctx context.Context) {
 			continue
 		}
 
-		// Check if it's time to retry
-		if time.Now().Before(dlqMsg.NextRetryAt) {
-			// If not time yet, we can either sleep or re-queue it.
-			// In a simple implementation, we can wait.
-			time.Sleep(time.Until(dlqMsg.NextRetryAt))
+		// (п.7 аудита): захват слота воркер-пула — блокируется, если все dlqWorkerPoolSize заняты
+		select {
+		case c.dlqWorkerPool <- struct{}{}:
+		case <-ctx.Done():
+			return
 		}
 
-		// Route based on original topic
-		var processErr error
-		metrics.DLQRetriesTotal.Inc()
-		switch dlqMsg.OriginalTopic {
-		case "barcode.generated":
-			processErr = c.handleBarcodeNewInternal(ctx, dlqMsg.Payload)
-		case "barcode.edited":
-			processErr = c.handleBarcodeEditedInternal(ctx, dlqMsg.Payload)
-		case "bulk.status":
-			processErr = c.handleBulkStatusInternal(ctx, dlqMsg.Payload)
-		default:
-			log.Printf("unknown original topic in DLQ: %s", dlqMsg.OriginalTopic)
-			continue
-		}
+		go func(msg kafka.Message, dlqMsg ports.DLQMessage) {
+			defer func() { <-c.dlqWorkerPool }() // просто читаю в никуда что бы освободить канал
 
-		if processErr != nil {
-			log.Printf("failed to reprocess message from DLQ (retry %d): %v", dlqMsg.RetryCount, processErr)
-			if dlqMsg.RetryCount < 10 { // Max 10 retries
-				if dlqErr := c.publisher.PublishToDLQ(ctx, dlqMsg.OriginalTopic, dlqMsg.Payload, processErr, dlqMsg.RetryCount+1); dlqErr != nil {
-					log.Printf("failed to publish to DLQ: %v", dlqErr)
-				}
-			} else {
-				log.Printf("max retries reached for message in DLQ: %v", dlqMsg.Payload)
+			c.processDLQMessage(ctx, dlqMsg)
+		}(msg, dlqMsg)
+	}
+}
+
+func (c *Consumer) processDLQMessage(ctx context.Context, dlqMsg ports.DLQMessage) {
+	// (п.3 аудита): неблокирующее ожидание — таймер вместо time.Sleep
+	if time.Now().Before(dlqMsg.NextRetryAt) {
+		select {
+		case <-time.After(time.Until(dlqMsg.NextRetryAt)):
+		case <-ctx.Done():
+			log.Printf("DLQ processing cancelled for message %d", dlqMsg.ID)
+			return
+		}
+	}
+
+	// Route based on original topic
+	var processErr error
+	metrics.DLQRetriesTotal.Inc()
+	switch dlqMsg.OriginalTopic {
+	case "barcode.generated":
+		processErr = c.handleBarcodeNewInternal(ctx, dlqMsg.Payload)
+	case "barcode.edited":
+		processErr = c.handleBarcodeEditedInternal(ctx, dlqMsg.Payload)
+	case "bulk.status":
+		processErr = c.handleBulkStatusInternal(ctx, dlqMsg.Payload)
+	default:
+		log.Printf("unknown original topic in DLQ: %s", dlqMsg.OriginalTopic)
+		return
+	}
+
+	if processErr != nil {
+		log.Printf("failed to reprocess message from DLQ (retry %d): %v", dlqMsg.RetryCount, processErr)
+		if dlqMsg.RetryCount < dlqMaxRetries {
+			if dlqErr := c.publisher.PublishToDLQ(ctx, dlqMsg.OriginalTopic, dlqMsg.Payload, processErr, dlqMsg.RetryCount+1); dlqErr != nil {
+				log.Printf("failed to publish to DLQ: %v", dlqErr)
 			}
 		} else {
-			log.Printf("successfully reprocessed message from DLQ")
+			log.Printf("max retries (%d) reached for DLQ message %d", dlqMaxRetries, dlqMsg.ID)
+		}
+	} else {
+		// (п.8 аудита): удаляем успешно обработанное сообщение из таблицы dlq_messages
+		log.Printf("successfully reprocessed DLQ message %d from topic %s, deleting from DB", dlqMsg.ID, dlqMsg.OriginalTopic)
+		if delErr := c.dlqRepo.Delete(ctx, dlqMsg.ID); delErr != nil {
+			log.Printf("failed to delete DLQ message %d from database: %v", dlqMsg.ID, delErr)
 		}
 	}
 }
@@ -403,17 +417,23 @@ func (c *Consumer) handleBarcodeNewInternal(ctx context.Context, data []byte) er
 	if err := json.Unmarshal(data, &payload); err != nil {
 		return err
 	}
+	// (п.10 аудита): Используем BarcodeType из Kafka-сообщения, дефолт PDF417 если пусто
+	barcodeType := payload.BarcodeType
+	if barcodeType == "" {
+		barcodeType = "PDF417"
+	}
+
 	item := &domain.GeneratedItem{
 		ID:         payload.ID,
 		UserID:     payload.UserID,
-		ItemType:   "PDF417",
+		ItemType:   barcodeType,
 		Source:     domain.SourceSingle,
 		Revision:   payload.Revision,
 		BatchID:    payload.BatchID,
 		BarcodeURL: payload.BarcodeURL,
 		Fields:     payload.Fields,
 		Billing:    payload.Billing,
-		EditsLimit: 1,
+		EditsLimit: c.freeEditsLimit, // (п.17 аудита): используем значение из конфига
 		CreatedAt:  payload.CreatedAt,
 		UpdatedAt:  payload.CreatedAt,
 	}
@@ -443,33 +463,18 @@ func (c *Consumer) handleBulkStatusInternal(ctx context.Context, data []byte) er
 	if err := json.Unmarshal(data, &payload); err != nil {
 		return err
 	}
-	batch, err := c.batchRepo.GetByID(ctx, payload.BatchID)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			batch = &domain.BatchHistory{
-				BatchID:       payload.BatchID,
-				UserID:        payload.UserID,
-				Requested:     payload.Requested,
-				Approved:      payload.Approved,
-				Generated:     payload.Generated,
-				Failed:        payload.Failed,
-				Status:        payload.Status,
-				TotalCharged:  payload.TotalCharged,
-				TotalReleased: payload.TotalReleased,
-				CreatedAt:     time.Now(),
-				UpdatedAt:     time.Now(),
-			}
-			return c.batchRepo.Create(ctx, batch)
-		}
-		return err
+	batch := &domain.BatchHistory{
+		BatchID:       payload.BatchID,
+		UserID:        payload.UserID,
+		Requested:     payload.Requested,
+		Approved:      payload.Approved,
+		Generated:     payload.Generated,
+		Failed:        payload.Failed,
+		Status:        batchStatusOrDefault(payload.Status),
+		TotalCharged:  payload.TotalCharged,
+		TotalReleased: payload.TotalReleased,
+		CreatedAt:     time.Now(),
+		UpdatedAt:     time.Now(),
 	}
-	batch.Requested = payload.Requested
-	batch.Approved = payload.Approved
-	batch.Generated = payload.Generated
-	batch.Failed = payload.Failed
-	batch.Status = payload.Status
-	batch.TotalCharged = payload.TotalCharged
-	batch.TotalReleased = payload.TotalReleased
-	batch.UpdatedAt = time.Now()
-	return c.batchRepo.Update(ctx, batch)
+	return c.batchRepo.Upsert(ctx, batch)
 }

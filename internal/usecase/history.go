@@ -134,8 +134,8 @@ func (u *HistoryUseCase) AdminEditStatus(ctx context.Context, id string, canEdit
 		return nil, fmt.Errorf("failed to update barcode status: %w", err)
 	}
 
-	// (п.7.5.2 ТЗ): Публикуем Kafka-событие, чтобы избежать split-brain с BFF
-	// Для BFF событие сигнализирует изменение статуса
+	// (п.12 аудита): Публикуем Kafka-событие, чтобы избежать split-brain с BFF
+	// Если Kafka недоступна — роняем запрос целиком, чтобы клиент повторил (fail-close)
 	err = u.publisher.PublishBarcodeEdited(ctx, ports.BarcodeEditedEvent{
 		ID:        item.ID,
 		Field:     "editFlag",
@@ -144,8 +144,7 @@ func (u *HistoryUseCase) AdminEditStatus(ctx context.Context, id string, canEdit
 		Timestamp: item.UpdatedAt,
 	})
 	if err != nil {
-		// Логируем ошибку, но возвращаем объект, т.к. бд уже обновлена
-		fmt.Printf("warn: failed to publish barcode.edited event to kafka: %v\n", err)
+		return nil, fmt.Errorf("kafka publish failed after DB update, DB may be out of sync: %w", err)
 	}
 
 	return item, nil
@@ -161,8 +160,8 @@ func (u *HistoryUseCase) GetStats(ctx context.Context, userID string, from, to t
 	return u.itemRepo.GetStats(ctx, userID, from, to)
 }
 
-func (u *HistoryUseCase) GetBulkStats(ctx context.Context, batchID string) (*domain.Stats, error) { // (п.5.3 ТЗ)
-	return u.itemRepo.GetBulkStats(ctx, batchID)
+func (u *HistoryUseCase) GetBulkStats(ctx context.Context, userID string, batchID string) (*domain.Stats, error) { // (п.5.3 ТЗ)
+	return u.itemRepo.GetBulkStats(ctx, userID, batchID)
 }
 
 // === Методы для Batch-операций (п.5.1 ТЗ) ===
@@ -178,8 +177,8 @@ func (u *HistoryUseCase) CheckFreeEdit(ctx context.Context, id string) (bool, er
 	return item.CanEdit(), nil
 }
 
-func (u *HistoryUseCase) BatchGetBarcodes(ctx context.Context, ids []string) ([]domain.GeneratedItem, error) { // (п.5.1 ТЗ)
-	return u.itemRepo.GetByIDs(ctx, ids)
+func (u *HistoryUseCase) BatchGetBarcodes(ctx context.Context, userID string, ids []string) ([]domain.GeneratedItem, error) { // (п.5.1 ТЗ)
+	return u.itemRepo.GetByIDs(ctx, userID, ids)
 }
 
 func (u *HistoryUseCase) GetLastByUser(ctx context.Context, userID string) (*domain.GeneratedItem, error) { // (п.8.1 ТЗ)

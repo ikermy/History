@@ -14,7 +14,12 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
-const sqlTimeToCancel = 5 * time.Second
+const (
+	sqlTimeToCancel     = 5 * time.Second
+	cleanupBatchSize    = 5000             // (п.13 аудита): размер чанка для порционного удаления
+	cleanupBatchTimeout = 30 * time.Second // (п.13 аудита): таймаут на один чанк больше, т.к. работаем маленькими порциями
+	maxPageLimit        = 100              // (п.4 аудита): жесткий верхний лимит пагинации для защиты от OOM/DoS
+)
 
 type DB struct {
 	conn *sql.DB
@@ -206,6 +211,9 @@ func (r *ItemRepository) GetByUserID(ctx context.Context, userID string, filter 
 	if limit < 1 {
 		limit = 10
 	}
+	if limit > maxPageLimit {
+		limit = maxPageLimit
+	}
 	offset := (page - 1) * limit
 
 	selectQuery := fmt.Sprintf(`
@@ -300,31 +308,59 @@ func (r *ItemRepository) SoftDelete(ctx context.Context, id, userID string) erro
 }
 
 func (r *ItemRepository) HardDeleteExpired(ctx context.Context, barCodeOlderThan, failedOlderThan time.Time) (int64, error) { // (п.7.3 ТЗ)
-	dbCtx, cancel := context.WithTimeout(ctx, sqlTimeToCancel)
-	defer cancel()
+	// (п.13 аудита): порционное удаление чанками по cleanupBatchSize, чтобы избежать отмены
+	// контекста по таймауту при большом количестве записей (poison-pill rollback loop).
+	var totalDeleted int64
 
-	failedQuery := "DELETE FROM failed_generations WHERE created_at < $1"
-	resFailed, err := r.conn.ExecContext(dbCtx, failedQuery, failedOlderThan)
-	if err != nil {
-		return 0, fmt.Errorf("failed to clear failed generations: %w", err)
+	// Удаляем failed_generations чанками
+	for {
+		chunkCtx, chunkCancel := context.WithTimeout(ctx, cleanupBatchTimeout)
+		failedQuery := `DELETE FROM failed_generations WHERE ctid IN (
+			SELECT ctid FROM failed_generations WHERE created_at < $1 LIMIT $2
+		)`
+		res, err := r.conn.ExecContext(chunkCtx, failedQuery, failedOlderThan, cleanupBatchSize)
+		chunkCancel()
+		if err != nil {
+			if totalDeleted > 0 {
+				return totalDeleted, fmt.Errorf("partial failure clearing failed generations: %w", err)
+			}
+			return 0, fmt.Errorf("failed to clear failed generations: %w", err)
+		}
+		affected, _ := res.RowsAffected()
+		totalDeleted += affected
+		if affected == 0 {
+			break
+		}
 	}
-	failedDeleted, _ := resFailed.RowsAffected()
 
-	barcodeQuery := `
-		DELETE FROM barcodes 
-		WHERE (deleted_at IS NOT NULL AND deleted_at < $1) 
-		   OR (expires_at IS NOT NULL AND expires_at < $1)
-	`
-	resBarcodes, err := r.conn.ExecContext(dbCtx, barcodeQuery, barCodeOlderThan)
-	if err != nil {
-		return failedDeleted, fmt.Errorf("failed to hard delete expired barcodes: %w", err)
+	// Удаляем barcodes чанками
+	for {
+		chunkCtx, chunkCancel := context.WithTimeout(ctx, cleanupBatchTimeout)
+		barcodeQuery := `DELETE FROM barcodes WHERE ctid IN (
+			SELECT ctid FROM barcodes
+			WHERE (deleted_at IS NOT NULL AND deleted_at < $1)
+			   OR (expires_at IS NOT NULL AND expires_at < $1)
+			LIMIT $2
+		)`
+		res, err := r.conn.ExecContext(chunkCtx, barcodeQuery, barCodeOlderThan, cleanupBatchSize)
+		chunkCancel()
+		if err != nil {
+			if totalDeleted > 0 {
+				return totalDeleted, fmt.Errorf("partial failure deleting expired barcodes: %w", err)
+			}
+			return totalDeleted, fmt.Errorf("failed to hard delete expired barcodes: %w", err)
+		}
+		affected, _ := res.RowsAffected()
+		totalDeleted += affected
+		if affected == 0 {
+			break
+		}
 	}
-	barcodesDeleted, _ := resBarcodes.RowsAffected()
 
-	return failedDeleted + barcodesDeleted, nil
+	return totalDeleted, nil
 }
 
-func (r *ItemRepository) GetByIDs(ctx context.Context, ids []string) ([]domain.GeneratedItem, error) {
+func (r *ItemRepository) GetByIDs(ctx context.Context, userID string, ids []string) ([]domain.GeneratedItem, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
@@ -333,10 +369,16 @@ func (r *ItemRepository) GetByIDs(ctx context.Context, ids []string) ([]domain.G
 	defer cancel()
 
 	placeholders := make([]string, len(ids))
-	args := make([]any, len(ids))
+	args := make([]any, 0, len(ids)+1)
 	for i, id := range ids {
 		placeholders[i] = fmt.Sprintf("$%d", i+1)
-		args[i] = id
+		args = append(args, id)
+	}
+
+	userIDClause := ""
+	if userID != "" {
+		userIDClause = fmt.Sprintf(" AND user_id = $%d", len(ids)+1)
+		args = append(args, userID)
 	}
 
 	query := fmt.Sprintf(`
@@ -344,8 +386,8 @@ func (r *ItemRepository) GetByIDs(ctx context.Context, ids []string) ([]domain.G
 		       edits_used, edits_limit, user_id, expires_at, deleted_at, 
 		       created_at, updated_at
 		FROM barcodes
-		WHERE id IN (%s) AND deleted_at IS NULL
-	`, strings.Join(placeholders, ", "))
+		WHERE id IN (%s) AND deleted_at IS NULL%s
+	`, strings.Join(placeholders, ", "), userIDClause)
 
 	rows, err := r.conn.QueryContext(dbCtx, query, args...)
 	if err != nil {
@@ -487,12 +529,12 @@ func (r *ItemRepository) GetStats(ctx context.Context, userID string, from, to t
 		stats.FailedByErrorCode[code] = count
 		totalFailed += int64(count)
 	}
-	stats.TotalFailed = totalFailed
 
+	stats.TotalFailed = totalFailed
 	return stats, nil
 }
 
-func (r *ItemRepository) GetBulkStats(ctx context.Context, batchID string) (*domain.Stats, error) { // (п.5.3 ТЗ)
+func (r *ItemRepository) GetBulkStats(ctx context.Context, userID string, batchID string) (*domain.Stats, error) { // (п.5.3 ТЗ)
 	dbCtx, cancel := context.WithTimeout(ctx, sqlTimeToCancel)
 	defer cancel()
 
@@ -505,10 +547,10 @@ func (r *ItemRepository) GetBulkStats(ctx context.Context, batchID string) (*dom
 	barcodeQuery := `
 		SELECT source, item_type, COUNT(*), SUM(edits_used)
 		FROM barcodes
-		WHERE batch_id = $1 AND deleted_at IS NULL
+		WHERE batch_id = $1 AND deleted_at IS NULL AND user_id = $2
 		GROUP BY source, item_type
 	`
-	rows, err := r.conn.QueryContext(dbCtx, barcodeQuery, batchID)
+	rows, err := r.conn.QueryContext(dbCtx, barcodeQuery, batchID, userID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get batch barcode stats: %w", err)
 	}
@@ -622,6 +664,39 @@ func (r *BatchHistoryRepository) Update(ctx context.Context, batch *domain.Batch
 	return nil
 }
 
+func (r *BatchHistoryRepository) Upsert(ctx context.Context, batch *domain.BatchHistory) error { // (п.6 аудита): потокобезопасный UPSERT
+	query := `
+		INSERT INTO batch_history (
+			batch_id, user_id, requested, approved, generated, failed, status, 
+			total_charged, total_released, started_at, completed_at, created_at, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		ON CONFLICT (batch_id) DO UPDATE SET
+			user_id = EXCLUDED.user_id,
+			requested = EXCLUDED.requested,
+			approved = EXCLUDED.approved,
+			generated = EXCLUDED.generated,
+			failed = EXCLUDED.failed,
+			status = EXCLUDED.status,
+			total_charged = EXCLUDED.total_charged,
+			total_released = EXCLUDED.total_released,
+			started_at = COALESCE(EXCLUDED.started_at, batch_history.started_at),
+			completed_at = COALESCE(EXCLUDED.completed_at, batch_history.completed_at),
+			updated_at = EXCLUDED.updated_at
+	`
+	dbCtx, cancel := context.WithTimeout(ctx, sqlTimeToCancel)
+	defer cancel()
+
+	_, err := r.conn.ExecContext(dbCtx, query,
+		batch.BatchID, batch.UserID, batch.Requested, batch.Approved, batch.Generated,
+		batch.Failed, string(batch.Status), batch.TotalCharged, batch.TotalReleased,
+		batch.StartedAt, batch.CompletedAt, batch.CreatedAt, batch.UpdatedAt,
+	)
+	if err != nil {
+		return fmt.Errorf("execute upsert batch query failed: %w", err)
+	}
+	return nil
+}
+
 func (r *BatchHistoryRepository) GetByUserID(ctx context.Context, userID string, page, limit int) ([]domain.BatchHistory, int64, error) { // (п.5.1 ТЗ)
 	dbCtx, cancel := context.WithTimeout(ctx, sqlTimeToCancel)
 	defer cancel()
@@ -631,6 +706,9 @@ func (r *BatchHistoryRepository) GetByUserID(ctx context.Context, userID string,
 	}
 	if limit < 1 {
 		limit = 10
+	}
+	if limit > maxPageLimit {
+		limit = maxPageLimit
 	}
 	offset := (page - 1) * limit
 
@@ -715,6 +793,9 @@ func (r *FailedGenerationRepository) GetByUserID(ctx context.Context, userID str
 	}
 	if limit < 1 {
 		limit = 10
+	}
+	if limit > maxPageLimit {
+		limit = maxPageLimit
 	}
 	offset := (page - 1) * limit
 

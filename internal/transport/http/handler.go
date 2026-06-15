@@ -164,13 +164,19 @@ func (h *Handler) DeleteBarcode(c *gin.Context) { // (п.7.1 ТЗ): Soft delete
 }
 
 func (h *Handler) BatchGetBarcodes(c *gin.Context) { // (п.5.1 ТЗ)
+	userID := c.GetString("userID")
+	if userID == "" {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "user ID not found in context"})
+		return
+	}
+
 	var req dto.BatchGetRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
-	items, err := h.uc.BatchGetBarcodes(c.Request.Context(), req.IDs)
+	items, err := h.uc.BatchGetBarcodes(c.Request.Context(), userID, req.IDs)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -187,13 +193,23 @@ func (h *Handler) GetStats(c *gin.Context) { // (п.8.1 ТЗ)
 
 	var from, to time.Time
 	var err error
+	// (п.15 аудита): Валидация формата дат, возвращаем 400 при ошибке
 	if fromStr != "" {
 		from, err = time.Parse("2006-01-02", fromStr)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid 'from' date format, expected YYYY-MM-DD"})
+			return
+		}
 	}
 	if toStr != "" {
 		to, err = time.Parse("2006-01-02", toStr)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid 'to' date format, expected YYYY-MM-DD"})
+			return
+		}
+		// Сдвигаем на конец дня, чтобы включить все записи за указанную дату
+		to = to.Add(24*time.Hour - time.Nanosecond)
 	}
-	_ = err
 
 	stats, err := h.uc.GetStats(c.Request.Context(), userID, from, to)
 	if err != nil {
@@ -229,7 +245,10 @@ func (h *Handler) GetBulkHistory(c *gin.Context) { // (п.8.1 ТЗ: bulk query)
 		return
 	}
 
-	stats, _ := h.uc.GetBulkStats(c.Request.Context(), batchID) // (п.5.3 ТЗ)
+	stats, err := h.uc.GetBulkStats(c.Request.Context(), userID, batchID) // (п.5.3 ТЗ)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"data":  items,
@@ -247,9 +266,15 @@ func (h *Handler) GetBulkHistory(c *gin.Context) { // (п.8.1 ТЗ: bulk query)
 // @Success 200 {object} domain.Stats
 // @Router /v1/history/bulk/{batchId}/stats [get]
 func (h *Handler) GetBulkHistoryStats(c *gin.Context) {
+	userID := c.GetString("userID")
+	if userID == "" {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "user ID not found in context"})
+		return
+	}
+
 	batchID := c.Param("batchId")
 
-	stats, err := h.uc.GetBulkStats(c.Request.Context(), batchID)
+	stats, err := h.uc.GetBulkStats(c.Request.Context(), userID, batchID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -422,12 +447,12 @@ func (h *Handler) InternalFailedGeneration(c *gin.Context) { // (п.4.3 ТЗ)
 
 	failed := &domain.FailedGeneration{
 		ID:           req.ID,
-		UserID:               req.UserID,
-		Revision:             req.Revision,
-		ErrorCode:            req.ErrorCode,
-		ErrorMessage:         req.ErrorMessage,
-		ExpiresAt:            &expiresAt,
-		CreatedAt:            time.Now(),
+		UserID:       req.UserID,
+		Revision:     req.Revision,
+		ErrorCode:    req.ErrorCode,
+		ErrorMessage: req.ErrorMessage,
+		ExpiresAt:    &expiresAt,
+		CreatedAt:    time.Now(),
 	}
 
 	if err := h.uc.SaveFailedGeneration(c.Request.Context(), failed); err != nil {
@@ -446,7 +471,7 @@ func (h *Handler) InternalBatchGetBarcodes(c *gin.Context) {
 		return
 	}
 
-	items, err := h.uc.BatchGetBarcodes(c.Request.Context(), req.IDs)
+	items, err := h.uc.BatchGetBarcodes(c.Request.Context(), "", req.IDs)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -464,7 +489,9 @@ func (h *Handler) handleError(c *gin.Context, err error) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "forbidden"})
 		return
 	}
-	c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	// (п.18 аудита): Логируем реальную ошибку, клиенту отдаём обезличенное сообщение
+	log.Printf("internal server error: %v", err)
+	c.JSON(http.StatusInternalServerError, gin.H{"error": "internal server error"})
 }
 
 // === UTILS ===

@@ -188,7 +188,10 @@ func TestHandler_GetBulkHistoryStats(t *testing.T) {
 	h := NewHandler(uc, nil)
 
 	r := gin.Default()
-	r.GET("/bulk/:batchId/stats", h.GetBulkHistoryStats)
+	r.GET("/bulk/:batchId/stats", func(c *gin.Context) {
+		c.Set("userID", "user-1")
+		h.GetBulkHistoryStats(c)
+	})
 
 	w := httptest.NewRecorder()
 	req, _ := http.NewRequest("GET", "/bulk/"+batchID+"/stats", nil)
@@ -302,11 +305,11 @@ func (m *MockPublisher) PublishToDLQ(ctx context.Context, topic string, payload 
 	return nil
 }
 
-func (m *MockItemRepoFull) GetByIDs(ctx context.Context, ids []string) ([]domain.GeneratedItem, error) {
+func (m *MockItemRepoFull) GetByIDs(ctx context.Context, userID string, ids []string) ([]domain.GeneratedItem, error) {
 	return []domain.GeneratedItem{}, nil
 }
 
-func (m *MockItemRepoFull) GetBulkStats(ctx context.Context, batchID string) (*domain.Stats, error) {
+func (m *MockItemRepoFull) GetBulkStats(ctx context.Context, userID string, batchID string) (*domain.Stats, error) {
 	return &domain.Stats{}, nil
 }
 

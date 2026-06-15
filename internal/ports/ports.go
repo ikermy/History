@@ -17,10 +17,10 @@ type ItemRepository interface {
 	HardDeleteExpired(ctx context.Context, barCodeOlderThan, failedOlderThan time.Time) (int64, error)           // (п.7.3 ТЗ)
 
 	// Дополнительные методы
-	GetByIDs(ctx context.Context, ids []string) ([]domain.GeneratedItem, error)
+	GetByIDs(ctx context.Context, userID string, ids []string) ([]domain.GeneratedItem, error)
 	GetLastByUser(ctx context.Context, userID string) (*domain.GeneratedItem, error)
 	GetStats(ctx context.Context, userID string, from, to time.Time) (*domain.Stats, error) // (п.8.1 ТЗ)
-	GetBulkStats(ctx context.Context, batchID string) (*domain.Stats, error)                // (п.5.3 ТЗ)
+	GetBulkStats(ctx context.Context, userID string, batchID string) (*domain.Stats, error) // (п.5.3 ТЗ)
 }
 
 // BatchHistoryRepository описывает операции с BatchHistory в бд (п.4.1.1 ТЗ)
@@ -28,6 +28,7 @@ type BatchHistoryRepository interface {
 	Create(ctx context.Context, batch *domain.BatchHistory) error
 	GetByID(ctx context.Context, batchID string) (*domain.BatchHistory, error)
 	Update(ctx context.Context, batch *domain.BatchHistory) error
+	Upsert(ctx context.Context, batch *domain.BatchHistory) error                                          // (п.6 аудита): потокобезопасный INSERT ... ON CONFLICT DO UPDATE
 	GetByUserID(ctx context.Context, userID string, page, limit int) ([]domain.BatchHistory, int64, error) // (п.5.1 ТЗ)
 }
 

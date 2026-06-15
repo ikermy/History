@@ -56,7 +56,7 @@ func main() {
 		}
 	}()
 
-	kafkaConsumer := kafka.NewConsumer(cfg.KafkaBrokers, itemRepo, batchRepo, dlqRepo, kafkaPublisher)
+	kafkaConsumer := kafka.NewConsumer(cfg.KafkaBrokers, itemRepo, batchRepo, dlqRepo, kafkaPublisher, cfg.FreeEditsLimit)
 	defer kafkaConsumer.Close()
 
 	// Запуск консьюминга в фоне

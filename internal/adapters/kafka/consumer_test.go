@@ -38,9 +38,10 @@ func (m *MockItemRepo) Update(ctx context.Context, item *domain.GeneratedItem) e
 
 type MockBatchRepo struct {
 	ports.BatchHistoryRepository
-	Items        map[string]*domain.BatchHistory
-	CreatedBatch *domain.BatchHistory
-	UpdatedBatch *domain.BatchHistory
+	Items         map[string]*domain.BatchHistory
+	CreatedBatch  *domain.BatchHistory
+	UpdatedBatch  *domain.BatchHistory
+	UpsertedBatch *domain.BatchHistory
 }
 
 func (m *MockBatchRepo) GetByID(ctx context.Context, id string) (*domain.BatchHistory, error) {
@@ -57,6 +58,11 @@ func (m *MockBatchRepo) Create(ctx context.Context, batch *domain.BatchHistory) 
 
 func (m *MockBatchRepo) Update(ctx context.Context, batch *domain.BatchHistory) error {
 	m.UpdatedBatch = batch
+	return nil
+}
+
+func (m *MockBatchRepo) Upsert(ctx context.Context, batch *domain.BatchHistory) error {
+	m.UpsertedBatch = batch
 	return nil
 }
 
@@ -160,11 +166,11 @@ func TestConsumer_HandleBulkStatus(t *testing.T) {
 
 	t.Run("Create new batch", func(t *testing.T) {
 		c.handleBulkStatus(context.Background(), msg)
-		if repo.CreatedBatch == nil {
-			t.Fatal("expected batch to be created")
+		if repo.UpsertedBatch == nil {
+			t.Fatal("expected batch to be upserted")
 		}
-		if repo.CreatedBatch.BatchID != batchID {
-			t.Errorf("expected batch ID %s, got %s", batchID, repo.CreatedBatch.BatchID)
+		if repo.UpsertedBatch.BatchID != batchID {
+			t.Errorf("expected batch ID %s, got %s", batchID, repo.UpsertedBatch.BatchID)
 		}
 	})
 
@@ -181,11 +187,11 @@ func TestConsumer_HandleBulkStatus(t *testing.T) {
 		msg2 := kafka.Message{Value: val}
 
 		c.handleBulkStatus(context.Background(), msg2)
-		if repo.CreatedBatch == nil || repo.CreatedBatch.BatchID != batchID2 {
-			t.Fatal("expected batch-2 to be created")
+		if repo.UpsertedBatch == nil || repo.UpsertedBatch.BatchID != batchID2 {
+			t.Fatal("expected batch-2 to be upserted")
 		}
-		if repo.CreatedBatch.Status != domain.BatchStatusPartialGenerated {
-			t.Errorf("expected status PARTIAL_GENERATED, got %s", repo.CreatedBatch.Status)
+		if repo.UpsertedBatch.Status != domain.BatchStatusPartialGenerated {
+			t.Errorf("expected status PARTIAL_GENERATED, got %s", repo.UpsertedBatch.Status)
 		}
 	})
 
@@ -200,11 +206,11 @@ func TestConsumer_HandleBulkStatus(t *testing.T) {
 		msg3 := kafka.Message{Value: val}
 
 		c.handleBulkStatus(context.Background(), msg3)
-		if repo.CreatedBatch == nil || repo.CreatedBatch.BatchID != batchID3 {
-			t.Fatal("expected batch-3 to be created")
+		if repo.UpsertedBatch == nil || repo.UpsertedBatch.BatchID != batchID3 {
+			t.Fatal("expected batch-3 to be upserted")
 		}
-		if repo.CreatedBatch.Status != domain.BatchStatusFailed {
-			t.Errorf("expected status FAILED, got %s", repo.CreatedBatch.Status)
+		if repo.UpsertedBatch.Status != domain.BatchStatusFailed {
+			t.Errorf("expected status FAILED, got %s", repo.UpsertedBatch.Status)
 		}
 	})
 }

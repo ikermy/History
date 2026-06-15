@@ -42,11 +42,13 @@ func (m *MockItemRepository) GetByUserID(ctx context.Context, userID string, fil
 	return result, int64(len(result)), nil
 }
 
-func (m *MockItemRepository) GetByIDs(ctx context.Context, ids []string) ([]domain.GeneratedItem, error) {
+func (m *MockItemRepository) GetByIDs(ctx context.Context, userID string, ids []string) ([]domain.GeneratedItem, error) {
 	var result []domain.GeneratedItem
 	for _, id := range ids {
 		if item, ok := m.Items[id]; ok {
-			result = append(result, *item)
+			if userID == "" || item.UserID == userID {
+				result = append(result, *item)
+			}
 		}
 	}
 	return result, nil
@@ -68,7 +70,7 @@ func (m *MockItemRepository) GetStats(ctx context.Context, userID string, from, 
 	return &domain.Stats{TotalRecords: int64(len(m.Items))}, nil
 }
 
-func (m *MockItemRepository) GetBulkStats(ctx context.Context, batchID string) (*domain.Stats, error) {
+func (m *MockItemRepository) GetBulkStats(ctx context.Context, userID string, batchID string) (*domain.Stats, error) {
 	return &domain.Stats{TotalRecords: 10}, nil
 }
 
@@ -337,7 +339,7 @@ func TestHistoryUseCase_GetBulkStats(t *testing.T) {
 	uc := NewHistoryUseCase(repo, nil, nil, nil, nil, 1)
 
 	t.Run("Get bulk stats", func(t *testing.T) {
-		stats, err := uc.GetBulkStats(ctx, "batch-1")
+		stats, err := uc.GetBulkStats(ctx, "u1", "batch-1")
 		if err != nil {
 			t.Fatalf("GetBulkStats failed: %v", err)
 		}
@@ -357,7 +359,7 @@ func TestHistoryUseCase_BatchGetBarcodes(t *testing.T) {
 	uc := NewHistoryUseCase(repo, nil, nil, nil, nil, 1)
 
 	t.Run("Batch get", func(t *testing.T) {
-		res, err := uc.BatchGetBarcodes(ctx, []string{"1", "2"})
+		res, err := uc.BatchGetBarcodes(ctx, "u1", []string{"1", "2"})
 		if err != nil {
 			t.Fatalf("BatchGetBarcodes failed: %v", err)
 		}
@@ -420,4 +422,3 @@ func (m *MockDLQRepoInHistory) Delete(ctx context.Context, id int64) error {
 func (m *MockPublisher) PublishToDLQ(ctx context.Context, topic string, payload []byte, err error, retryCount int) error {
 	return nil
 }
-

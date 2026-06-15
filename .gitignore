@@ -1,5 +1,7 @@
 # TZ
 _TZ
+# Plans
+plans
 # Go build artifacts
 bin/
 dist/
